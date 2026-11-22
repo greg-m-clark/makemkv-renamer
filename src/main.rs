@@ -103,25 +103,29 @@ fn run() -> Result<()> {
     };
     let client = movies::client()?;
     let cache = movies::ensure_cache(&client, &cache_dir)?;
-    let candidates = movies::search(&cache, &query)?;
-    if candidates.is_empty() {
-        bail!("No titles found in the TMDB export");
-    }
     let token = std::env::var("TMDB_READ_ACCESS_TOKEN")
         .context("Set TMDB_READ_ACCESS_TOKEN to your TMDB API Read Access Token")?;
     if token.trim().is_empty() {
         bail!("TMDB_READ_ACCESS_TOKEN is empty");
     }
-    let matches = movies::details(&client, &token, candidates, &videos)?;
-    println!("\nTMDB matches (score combines title similarity and closest runtime):");
+    let local = movies::search(&cache, &query)?;
+    let candidates = movies::search_api(&client, &token, &query, local)?;
+    if candidates.is_empty() {
+        bail!("No movies found in the TMDB export or API search");
+    }
+    let matches = movies::details(&client, &token, candidates, &videos, &query)?;
+    println!("\nTMDB matches (overall score: 80% title, 20% runtime closeness):");
     for (i, movie) in matches.iter().enumerate() {
         println!(
-            "  {}. {} ({}) | score {:.1} | title {:.1}% | runtime {} | closest {}",
+            "  {}. {} ({}) | overall score {:.1}% | title {:.1}% | runtime closeness {} | runtime {} | closest {}",
             i + 1,
             movie.title,
             movie.year.as_deref().unwrap_or("unknown year"),
             movie.score * 100.0,
             movie.title_score * 100.0,
+            movie
+                .runtime_closeness
+                .map_or_else(|| "unknown".to_owned(), |score| format!("{score:.3}")),
             movie
                 .runtime
                 .map_or_else(|| "unknown".to_owned(), |r| format!("{r} min")),
@@ -137,6 +141,22 @@ fn run() -> Result<()> {
                     videos[v].seconds / 60.0
                 )
             )
+        );
+        if movie.matched_title != movie.title {
+            println!("     Matched title: {}", movie.matched_title);
+        }
+        println!(
+            "     Director: {} | Cast: {}",
+            if movie.directors.is_empty() {
+                "unknown".to_owned()
+            } else {
+                movie.directors.join(", ")
+            },
+            if movie.cast.is_empty() {
+                "unknown".to_owned()
+            } else {
+                movie.cast.join(", ")
+            },
         );
     }
     println!("  0. Enter a title and year manually");

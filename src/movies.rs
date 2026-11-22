@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAX_MATCHES: usize = 20;
+const MAX_CHOICES: usize = 10;
 const MAX_CACHE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Debug, Deserialize)]
@@ -21,6 +22,19 @@ struct ExportMovie {
 pub struct Candidate {
     id: u64,
     title_score: f64,
+    matched_title: String,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    results: Vec<SearchMovie>,
+}
+
+#[derive(Deserialize)]
+struct SearchMovie {
+    id: u64,
+    title: String,
+    original_title: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +42,47 @@ struct MovieDetails {
     title: String,
     release_date: Option<String>,
     runtime: Option<u32>,
+    credits: Credits,
+    alternative_titles: AlternativeTitles,
+    translations: Translations,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlternativeTitles {
+    titles: Vec<TranslatedTitle>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Translations {
+    translations: Vec<Translation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Translation {
+    data: TranslatedTitle,
+}
+
+#[derive(Debug, Deserialize)]
+struct TranslatedTitle {
+    title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Credits {
+    cast: Vec<CastMember>,
+    crew: Vec<CrewMember>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CastMember {
+    name: String,
+    order: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct CrewMember {
+    name: String,
+    job: String,
 }
 
 #[derive(Debug)]
@@ -36,8 +91,12 @@ pub struct Match {
     pub year: Option<String>,
     pub runtime: Option<u32>,
     pub title_score: f64,
+    pub runtime_closeness: Option<f64>,
     pub score: f64,
     pub video_index: Option<usize>,
+    pub directors: Vec<String>,
+    pub cast: Vec<String>,
+    pub matched_title: String,
 }
 
 pub fn client() -> Result<Client> {
@@ -155,15 +214,15 @@ pub fn search(path: &Path, query: &str) -> Result<Vec<Candidate>> {
         let line = line.with_context(|| format!("Cannot read TMDB export line {}", index + 1))?;
         let movie: ExportMovie = serde_json::from_str(&line)
             .with_context(|| format!("Invalid TMDB export record at line {}", index + 1))?;
-        let title = naming::normalize(&movie.original_title);
-        if title.is_empty() {
+        if naming::normalize(&movie.original_title).is_empty() {
             continue;
         }
-        let title_score = rapidfuzz::fuzz::ratio(query.chars(), title.chars());
+        let title_score = similarity(&query, &movie.original_title);
         if best.len() < MAX_MATCHES || title_score > best.last().unwrap().title_score {
             best.push(Candidate {
                 id: movie.id,
                 title_score,
+                matched_title: movie.original_title,
             });
             best.sort_by(|a, b| {
                 b.title_score
@@ -176,9 +235,76 @@ pub fn search(path: &Path, query: &str) -> Result<Vec<Candidate>> {
     Ok(best)
 }
 
-fn score(title_score: f64, runtime: Option<u32>, videos: &[Video]) -> (f64, Option<usize>) {
+fn similarity(normalized_query: &str, title: &str) -> f64 {
+    rapidfuzz::fuzz::ratio(normalized_query.chars(), naming::normalize(title).chars())
+}
+
+pub fn search_api(
+    client: &Client,
+    token: &str,
+    query: &str,
+    local: Vec<Candidate>,
+) -> Result<Vec<Candidate>> {
+    search_api_from_base(client, "https://api.themoviedb.org", token, query, local)
+}
+
+fn search_api_from_base(
+    client: &Client,
+    base: &str,
+    token: &str,
+    query: &str,
+    local: Vec<Candidate>,
+) -> Result<Vec<Candidate>> {
+    let response: SearchResponse = client
+        .get(format!("{base}/3/search/movie"))
+        .query(&[("query", query)])
+        .bearer_auth(token)
+        .send()
+        .context("TMDB movie search failed")?
+        .error_for_status()
+        .context("TMDB movie search failed")?
+        .json()
+        .context("Invalid TMDB movie search response")?;
+    let normalized_query = naming::normalize(query);
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for movie in response.results {
+        let mut candidate = Candidate {
+            id: movie.id,
+            title_score: 0.0,
+            matched_title: movie.title.clone(),
+        };
+        for title in [&movie.title, &movie.original_title] {
+            let title_score = similarity(&normalized_query, title);
+            if title_score > candidate.title_score {
+                candidate.title_score = title_score;
+                candidate.matched_title.clone_from(title);
+            }
+        }
+        merge_candidate(&mut candidates, candidate);
+    }
+    for candidate in local {
+        merge_candidate(&mut candidates, candidate);
+    }
+    Ok(candidates)
+}
+
+fn merge_candidate(candidates: &mut Vec<Candidate>, candidate: Candidate) {
+    if let Some(existing) = candidates.iter_mut().find(|item| item.id == candidate.id) {
+        if candidate.title_score > existing.title_score {
+            *existing = candidate;
+        }
+    } else {
+        candidates.push(candidate);
+    }
+}
+
+fn score(
+    title_score: f64,
+    runtime: Option<u32>,
+    videos: &[Video],
+) -> (f64, Option<f64>, Option<usize>) {
     let Some(runtime) = runtime.filter(|r| *r > 0) else {
-        return (title_score * 0.8, None);
+        return (title_score * 0.8, None, None);
     };
     let closest = videos.iter().enumerate().min_by(|(_, a), (_, b)| {
         (a.seconds - f64::from(runtime) * 60.0)
@@ -187,11 +313,15 @@ fn score(title_score: f64, runtime: Option<u32>, videos: &[Video]) -> (f64, Opti
     });
     match closest {
         Some((index, video)) => {
-            let difference_minutes = (video.seconds / 60.0 - f64::from(runtime)).abs();
-            let runtime_score = (1.0 - difference_minutes / 30.0).clamp(0.0, 1.0);
-            (title_score * 0.8 + runtime_score * 0.2, Some(index))
+            let movie_seconds = f64::from(runtime) * 60.0;
+            let closeness = video.seconds.min(movie_seconds) / video.seconds.max(movie_seconds);
+            (
+                title_score * 0.8 + closeness * 0.2,
+                Some(closeness),
+                Some(index),
+            )
         }
-        None => (title_score * 0.8, None),
+        None => (title_score * 0.8, None, None),
     }
 }
 
@@ -200,6 +330,7 @@ pub fn details(
     token: &str,
     candidates: Vec<Candidate>,
     videos: &[Video],
+    query: &str,
 ) -> Result<Vec<Match>> {
     details_from_base(
         client,
@@ -207,6 +338,7 @@ pub fn details(
         token,
         candidates,
         videos,
+        query,
     )
 }
 
@@ -216,11 +348,17 @@ fn details_from_base(
     token: &str,
     candidates: Vec<Candidate>,
     videos: &[Video],
+    query: &str,
 ) -> Result<Vec<Match>> {
     let mut matches = Vec::new();
-    for candidate in candidates {
+    let normalized_query = naming::normalize(query);
+    for mut candidate in candidates {
         let response = client
             .get(format!("{base}/3/movie/{}", candidate.id))
+            .query(&[(
+                "append_to_response",
+                "credits,alternative_titles,translations",
+            )])
             .bearer_auth(token)
             .send()
             .with_context(|| format!("Could not retrieve TMDB movie {}", candidate.id))?;
@@ -243,17 +381,59 @@ fn details_from_base(
             .filter(|year| naming::valid_year(year))
             .map(str::to_owned);
         let runtime = details.runtime.filter(|r| *r > 0);
-        let (score, video_index) = score(candidate.title_score, runtime, videos);
+        for title in std::iter::once(&details.title)
+            .chain(
+                details
+                    .alternative_titles
+                    .titles
+                    .iter()
+                    .map(|item| &item.title),
+            )
+            .chain(
+                details
+                    .translations
+                    .translations
+                    .iter()
+                    .map(|item| &item.data.title),
+            )
+        {
+            let title_score = similarity(&normalized_query, title);
+            if title_score > candidate.title_score {
+                candidate.title_score = title_score;
+                candidate.matched_title.clone_from(title);
+            }
+        }
+        let (score, runtime_closeness, video_index) = score(candidate.title_score, runtime, videos);
+        let directors = details
+            .credits
+            .crew
+            .into_iter()
+            .filter(|person| person.job == "Director" && !person.name.trim().is_empty())
+            .map(|person| person.name)
+            .collect();
+        let mut cast = details.credits.cast;
+        cast.sort_by_key(|person| person.order);
+        let cast = cast
+            .into_iter()
+            .filter(|person| !person.name.trim().is_empty())
+            .take(3)
+            .map(|person| person.name)
+            .collect();
         matches.push(Match {
             title: details.title,
             year,
             runtime,
             title_score: candidate.title_score,
+            runtime_closeness,
             score,
             video_index,
+            directors,
+            cast,
+            matched_title: candidate.matched_title,
         });
     }
     matches.sort_by(|a, b| b.score.total_cmp(&a.score));
+    matches.truncate(MAX_CHOICES);
     if matches.is_empty() {
         bail!("None of the matching movies could be retrieved from TMDB");
     }
@@ -276,11 +456,32 @@ mod tests {
                 seconds: 7200.0,
             },
         ];
-        let (exact, selected) = score(0.9, Some(120), &videos);
+        let (exact, closeness, selected) = score(0.9, Some(120), &videos);
         assert_eq!(selected, Some(1));
+        assert_eq!(closeness, Some(1.0));
         assert!((exact - 0.92).abs() < 1e-10);
         assert!(score(0.9, Some(90), &videos).0 < exact);
-        assert_eq!(score(1.0, None, &videos), (0.8, None));
+        assert_eq!(score(1.0, None, &videos), (0.8, None, None));
+        assert_eq!(score(1.0, Some(0), &videos), (0.8, None, None));
+        assert_eq!(score(1.0, Some(120), &[]), (0.8, None, None));
+    }
+
+    #[test]
+    fn runtime_closeness_is_symmetric_and_weighted() {
+        let videos = vec![Video {
+            path: "one-hour.mkv".into(),
+            seconds: 3600.0,
+        }];
+        for runtime in [30, 120] {
+            let (overall, closeness, index) = score(0.75, Some(runtime), &videos);
+            assert_eq!(closeness, Some(0.5));
+            assert_eq!(index, Some(0));
+            assert!((overall - 0.7).abs() < 1e-10);
+        }
+        let (_, closeness, _) = score(1.0, Some(60), &videos);
+        assert_eq!(closeness, Some(1.0));
+        let (_, closeness, _) = score(1.0, Some(240), &videos);
+        assert_eq!(closeness, Some(0.25));
     }
 
     #[test]
@@ -320,9 +521,11 @@ mod tests {
                 request.extend_from_slice(&buffer[..count]);
             }
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-            assert!(request.starts_with("get /3/movie/42 "));
+            assert!(request.starts_with(
+                "get /3/movie/42?append_to_response=credits%2calternative_titles%2ctranslations "
+            ));
             assert!(request.contains("authorization: bearer test-token"));
-            let body = r#"{"title":"Movie","release_date":"2001-02-03","runtime":120}"#;
+            let body = r#"{"title":"Movie","release_date":"2001-02-03","runtime":120,"credits":{"cast":[{"name":"Third","order":2},{"name":"First","order":0},{"name":"Fourth","order":3},{"name":"Second","order":1}],"crew":[{"name":"Writer","job":"Writer"},{"name":"Director One","job":"Director"},{"name":"Director Two","job":"Director"}]},"alternative_titles":{"titles":[{"title":"Alternative Movie"}]},"translations":{"translations":[{"data":{"title":"The Beast"}}]}}"#;
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -347,15 +550,200 @@ mod tests {
             "test-token",
             vec![Candidate {
                 id: 42,
-                title_score: 1.0,
+                title_score: 0.1,
+                matched_title: "Movie".to_owned(),
             }],
             &videos,
+            "The Beast",
         )
         .unwrap();
         server.join().unwrap();
         assert_eq!(matches[0].year.as_deref(), Some("2001"));
         assert_eq!(matches[0].runtime, Some(120));
         assert_eq!(matches[0].video_index, Some(1));
+        assert_eq!(matches[0].runtime_closeness, Some(1.0));
+        assert_eq!(matches[0].score, 1.0);
+        assert_eq!(matches[0].matched_title, "The Beast");
+        assert_eq!(matches[0].directors, ["Director One", "Director Two"]);
+        assert_eq!(matches[0].cast, ["First", "Second", "Third"]);
+    }
+
+    #[test]
+    fn limits_choices_after_sorting_and_handles_empty_credits() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let body = r#"{"title":"Movie","release_date":null,"runtime":null,"credits":{"cast":[],"crew":[]},"alternative_titles":{"titles":[]},"translations":{"translations":[]}}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let candidates = (0..12)
+            .map(|id| Candidate {
+                id,
+                title_score: id as f64 / 12.0,
+                matched_title: "unrelated".to_owned(),
+            })
+            .collect();
+        let matches = details_from_base(
+            &client().unwrap(),
+            &base,
+            "test-token",
+            candidates,
+            &[],
+            "zzzz",
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(matches.len(), 10);
+        assert!((matches[0].title_score - 11.0 / 12.0).abs() < 1e-10);
+        assert!((matches[9].title_score - 2.0 / 12.0).abs() < 1e-10);
+        assert!(matches[0].directors.is_empty());
+        assert!(matches[0].cast.is_empty());
+    }
+
+    #[test]
+    fn api_search_merges_localized_results_with_local_candidates() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /3/search/movie?query=the+beast "));
+            assert!(request.contains("authorization: bearer test-token"));
+            let body = r#"{"results":[{"id":914206,"title":"The Beast","original_title":"La Bête"},{"id":7,"title":"Another","original_title":"Another"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let candidates = search_api_from_base(
+            &client().unwrap(),
+            &base,
+            "test-token",
+            "The Beast",
+            vec![
+                Candidate {
+                    id: 914206,
+                    title_score: 0.1,
+                    matched_title: "La Bête".to_owned(),
+                },
+                Candidate {
+                    id: 8,
+                    title_score: 0.9,
+                    matched_title: "The Beasts".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].id, 914206);
+        assert_eq!(candidates[0].matched_title, "The Beast");
+        assert_eq!(candidates[0].title_score, 1.0);
+        assert!(candidates.iter().any(|candidate| candidate.id == 8));
+    }
+
+    #[test]
+    fn localized_beast_result_is_ranked_with_local_matches() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..22 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let body = if request.starts_with("GET /3/search/movie?") {
+                    r#"{"results":[{"id":914206,"title":"The Beast","original_title":"La Bête"}]}"#
+                } else if request.starts_with("GET /3/movie/914206?") {
+                    r#"{"title":"The Beast","release_date":"2024-02-07","runtime":146,"credits":{"cast":[],"crew":[]},"alternative_titles":{"titles":[]},"translations":{"translations":[]}}"#
+                } else {
+                    r#"{"title":"The Beast","release_date":"2000-01-01","runtime":90,"credits":{"cast":[],"crew":[]},"alternative_titles":{"titles":[]},"translations":{"translations":[]}}"#
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for id in 1..=20 {
+            writeln!(file, r#"{{"id":{id},"original_title":"The Beast"}}"#).unwrap();
+        }
+        let client = client().unwrap();
+        let local = search(file.path(), "The Beast").unwrap();
+        let candidates =
+            search_api_from_base(&client, &base, "test-token", "The Beast", local).unwrap();
+        let videos = vec![Video {
+            path: "feature.mkv".into(),
+            seconds: 146.0 * 60.0,
+        }];
+        let matches = details_from_base(
+            &client,
+            &base,
+            "test-token",
+            candidates,
+            &videos,
+            "The Beast",
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(matches.len(), 10);
+        assert_eq!(matches[0].title, "The Beast");
+        assert_eq!(matches[0].year.as_deref(), Some("2024"));
+        assert_eq!(matches[0].runtime, Some(146));
+        assert_eq!(matches[0].title_score, 1.0);
         assert_eq!(matches[0].score, 1.0);
     }
 }

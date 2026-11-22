@@ -36,14 +36,22 @@ initial download stops the program. The program tries earlier dates if today's
 export is not yet available. Downloads are validated before replacing the cache.
 
 The directory name is searched after removing recognized cut names and a
-parenthesized or bracketed year. TMDB exports contain original titles, so
-localized titles may not match well. The top 20 fuzzy title matches are looked
-up using the TMDB API. They are ranked using 80% title similarity and 20%
-runtime similarity: an exact runtime receives full runtime credit, decreasing
-linearly to zero at a difference of 30 minutes. A missing runtime gets no
-runtime credit and requires manual video selection. Runtimes of alternate cuts
+parenthesized or bracketed year. The program combines the top 20 local original
+title matches with the first page of TMDB movie search results, removing
+duplicates by movie ID. It compares the query against original, translated and
+alternative titles available for each candidate and uses the best title score.
+The 10 highest-scoring matches are shown with their
+directors and up to three top-billed cast members when available. They are
+ranked by an overall score of 80% title similarity and 20% runtime closeness.
+The closest video is chosen by absolute
+runtime difference; its closeness is the shorter runtime divided by the longer,
+from 0 to 1. An exact match scores 1, and a 60-minute video compared with a
+30- or 120-minute movie scores 0.5. A missing runtime gets no runtime credit
+and requires manual video selection. Runtimes of alternate cuts
 may differ from TMDB's runtime, so check the suggested file before confirming.
 Probe failures are reported and those files are excluded.
+TMDB searches and metadata requests require network access; only the first
+search results page is considered, so not every localized title will appear.
 
 Choose a match or enter your own title and year. For a manually entered movie,
 choose the video yourself. When requested, choose a detected cut or type one.
