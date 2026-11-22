@@ -20,6 +20,7 @@ struct Args {
     ffprobe: PathBuf,
 }
 
+/// Prints a prompt and reads one trimmed line, failing on EOF or an I/O error.
 fn prompt(message: &str) -> Result<String> {
     print!("{message}");
     io::stdout().flush()?;
@@ -30,6 +31,7 @@ fn prompt(message: &str) -> Result<String> {
     Ok(input.trim().to_owned())
 }
 
+/// Asks for confirmation, accepting yes or no and defaulting to no.
 fn yes(message: &str) -> Result<bool> {
     loop {
         match prompt(message)?.to_ascii_lowercase().as_str() {
@@ -40,6 +42,7 @@ fn yes(message: &str) -> Result<bool> {
     }
 }
 
+/// Repeats a prompt until the user supplies a nonempty value.
 fn required(message: &str) -> Result<String> {
     loop {
         let value = prompt(message)?;
@@ -50,6 +53,7 @@ fn required(message: &str) -> Result<String> {
     }
 }
 
+/// Reads a number from 1 through `max` and returns its zero-based index.
 fn choose_number(message: &str, max: usize) -> Result<usize> {
     loop {
         let input = prompt(message)?;
@@ -62,6 +66,7 @@ fn choose_number(message: &str, max: usize) -> Result<usize> {
     }
 }
 
+/// Displays the available videos and returns the selected zero-based index.
 fn choose_video(videos: &[video::Video]) -> Result<usize> {
     println!("Available videos:");
     for (index, video) in videos.iter().enumerate() {
@@ -75,6 +80,10 @@ fn choose_video(videos: &[video::Video]) -> Result<usize> {
     choose_number("Video number: ", videos.len())
 }
 
+/// Runs the interactive search, selection, and confirmed rename workflow.
+///
+/// Errors are propagated to the caller; declining the final confirmation leaves
+/// the files unchanged.
 fn run() -> Result<()> {
     let args = Args::parse();
     let directory = args
@@ -273,6 +282,7 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Prompts until the user enters a valid four-digit release year.
 fn read_year() -> Result<String> {
     loop {
         let year = required("Release year (YYYY): ")?;
@@ -283,6 +293,10 @@ fn read_year() -> Result<String> {
     }
 }
 
+/// Renames a video within its directory, then renames the directory.
+///
+/// `new_video` must be inside the original directory. Existing destinations
+/// are rejected, and a failed directory rename triggers a video rename rollback.
 fn rename(dir: &Path, video: &Path, new_dir: &Path, new_video: &Path) -> Result<()> {
     // Recheck immediately before the first move to avoid overwriting existing files.
     naming::check_destination(video, new_video)?;
@@ -307,6 +321,7 @@ fn rename(dir: &Path, video: &Path, new_dir: &Path, new_video: &Path) -> Result<
     Ok(())
 }
 
+/// Starts the CLI and reports an error with a nonzero exit status on failure.
 fn main() {
     if let Err(error) = run() {
         eprintln!("Error: {error:#}");
@@ -318,6 +333,7 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// Checks that renaming leaves unrelated videos untouched.
     #[test]
     fn renames_selected_video_and_directory_without_changing_other_files() {
         let parent = tempfile::tempdir().unwrap();
@@ -341,6 +357,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// Checks that an existing directory prevents any rename.
     #[test]
     fn refuses_collision_without_changing_original() {
         let parent = tempfile::tempdir().unwrap();

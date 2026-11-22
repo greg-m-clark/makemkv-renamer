@@ -99,6 +99,7 @@ pub struct Match {
     pub matched_title: String,
 }
 
+/// Creates the HTTP client used for TMDB requests, with a user agent and timeout.
 pub fn client() -> Result<Client> {
     Ok(Client::builder()
         .user_agent(concat!("makemkv-renamer/", env!("CARGO_PKG_VERSION")))
@@ -106,6 +107,10 @@ pub fn client() -> Result<Client> {
         .build()?)
 }
 
+/// Returns the cached movie export, prompting to download if missing or 30 days old.
+///
+/// Declining a refresh retains the existing file; declining an initial download
+/// returns an error.
 pub fn ensure_cache(client: &Client, cache_dir: &Path) -> Result<PathBuf> {
     let path = cache_dir.join("movie_ids.json");
     let metadata = match std::fs::metadata(&path) {
@@ -143,6 +148,10 @@ pub fn ensure_cache(client: &Client, cache_dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Downloads and validates a recent TMDB gzip export before replacing the cache.
+///
+/// Tries up to seven dates, beginning with the expected latest available date;
+/// a missing export advances to the previous day, while other failures are errors.
 fn download(client: &Client, cache_dir: &Path, path: &Path) -> Result<()> {
     std::fs::create_dir_all(cache_dir).context("Cannot create cache directory")?;
     let now = Utc::now();
@@ -206,6 +215,10 @@ fn download(client: &Client, cache_dir: &Path, path: &Path) -> Result<()> {
     bail!("No TMDB export was available for the past seven days");
 }
 
+/// Streams the local JSON-lines export and returns up to 20 best original-title matches.
+///
+/// Candidates are sorted by descending normalized title similarity, then movie
+/// ID. Invalid or unreadable records produce an error.
 pub fn search(path: &Path, query: &str) -> Result<Vec<Candidate>> {
     let reader = BufReader::new(std::fs::File::open(path).context("Cannot open TMDB export")?);
     let query = naming::normalize(query);
@@ -235,10 +248,15 @@ pub fn search(path: &Path, query: &str) -> Result<Vec<Candidate>> {
     Ok(best)
 }
 
+/// Computes fuzzy similarity between an already normalized query and a title.
 fn similarity(normalized_query: &str, title: &str) -> f64 {
     rapidfuzz::fuzz::ratio(normalized_query.chars(), naming::normalize(title).chars())
 }
 
+/// Combines the first TMDB movie-search page with local candidates by movie ID.
+///
+/// For duplicate IDs, retains the highest title similarity and its matching
+/// title. Authentication, network, and response errors are returned.
 pub fn search_api(
     client: &Client,
     token: &str,
@@ -248,6 +266,10 @@ pub fn search_api(
     search_api_from_base(client, "https://api.themoviedb.org", token, query, local)
 }
 
+/// Searches the given API base URL and merges results with local candidates.
+///
+/// API candidates keep their response order, followed by any local-only
+/// candidates. The configurable base also allows requests to a test server.
 fn search_api_from_base(
     client: &Client,
     base: &str,
@@ -288,6 +310,7 @@ fn search_api_from_base(
     Ok(candidates)
 }
 
+/// Adds a movie candidate or replaces the same ID when its title score is higher.
 fn merge_candidate(candidates: &mut Vec<Candidate>, candidate: Candidate) {
     if let Some(existing) = candidates.iter_mut().find(|item| item.id == candidate.id) {
         if candidate.title_score > existing.title_score {
@@ -298,6 +321,13 @@ fn merge_candidate(candidates: &mut Vec<Candidate>, candidate: Candidate) {
     }
 }
 
+/// Scores title similarity and the closest video's runtime against a TMDB movie.
+///
+/// `runtime` is in minutes, while video durations are in seconds. Returns the
+/// overall score, runtime closeness, and selected video index. Closeness is the
+/// shorter duration divided by the longer; the overall score weights title 80%
+/// and runtime 20%. Missing or zero runtime, or no videos, gives no runtime
+/// credit and returns `None` for both closeness and video index.
 fn score(
     title_score: f64,
     runtime: Option<u32>,
@@ -325,6 +355,10 @@ fn score(
     }
 }
 
+/// Retrieves TMDB metadata and returns up to ten matches sorted by overall score.
+///
+/// Compares each candidate against its translated and alternative titles and
+/// includes director and top-billed cast information.
 pub fn details(
     client: &Client,
     token: &str,
@@ -342,6 +376,10 @@ pub fn details(
     )
 }
 
+/// Retrieves and ranks movie details from the given API base URL.
+///
+/// Missing movies are reported and skipped; other request or parsing failures
+/// are returned. Returns an error if no candidate can be retrieved.
 fn details_from_base(
     client: &Client,
     base: &str,
@@ -444,6 +482,7 @@ fn details_from_base(
 mod tests {
     use super::*;
 
+    /// Checks closest-video selection and missing-runtime scoring.
     #[test]
     fn ranking_uses_closest_runtime_and_handles_missing_runtime() {
         let videos = vec![
@@ -466,6 +505,7 @@ mod tests {
         assert_eq!(score(1.0, Some(120), &[]), (0.8, None, None));
     }
 
+    /// Checks symmetric runtime ratios and the title/runtime weighting.
     #[test]
     fn runtime_closeness_is_symmetric_and_weighted() {
         let videos = vec![Video {
@@ -484,6 +524,7 @@ mod tests {
         assert_eq!(closeness, Some(0.25));
     }
 
+    /// Checks that local export titles are ranked by fuzzy similarity.
     #[test]
     fn search_streams_export_and_ranks_title_similarity() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -494,6 +535,7 @@ mod tests {
         assert_eq!(found[0].title_score, 1.0);
     }
 
+    /// Checks that malformed local export records produce an error.
     #[test]
     fn invalid_cache_is_reported() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -501,6 +543,7 @@ mod tests {
         assert!(search(file.path(), "title").is_err());
     }
 
+    /// Checks metadata, translated-title scoring, and ordered credits from the API.
     #[test]
     fn details_use_api_year_runtime_and_closest_video() {
         use std::io::{Read, Write};
@@ -568,6 +611,7 @@ mod tests {
         assert_eq!(matches[0].cast, ["First", "Second", "Third"]);
     }
 
+    /// Checks that ranking precedes the ten-choice limit and empty credits are kept.
     #[test]
     fn limits_choices_after_sorting_and_handles_empty_credits() {
         use std::io::{Read, Write};
@@ -622,6 +666,7 @@ mod tests {
         assert!(matches[0].cast.is_empty());
     }
 
+    /// Checks that API and local search results merge by ID using the best title.
     #[test]
     fn api_search_merges_localized_results_with_local_candidates() {
         use std::io::{Read, Write};
@@ -680,6 +725,7 @@ mod tests {
         assert!(candidates.iter().any(|candidate| candidate.id == 8));
     }
 
+    /// Checks that a localized API match competes with local results by runtime.
     #[test]
     fn localized_beast_result_is_ranked_with_local_matches() {
         use std::io::{Read, Write};

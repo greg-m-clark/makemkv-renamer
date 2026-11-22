@@ -19,6 +19,10 @@ struct ProbeFormat {
     duration: String,
 }
 
+/// Probes supported video files directly inside `directory` using `ffprobe`.
+///
+/// Files with unreadable durations are reported and skipped. Returns an error
+/// if probing cannot start or no usable video remains; does not recurse.
 pub fn scan(directory: &Path, ffprobe: &Path) -> Result<Vec<Video>> {
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(directory).context("Cannot read video directory")? {
@@ -79,6 +83,7 @@ pub fn scan(directory: &Path, ffprobe: &Path) -> Result<Vec<Video>> {
     Ok(videos)
 }
 
+/// Parses an ffprobe JSON response into a positive, finite duration in seconds.
 fn parse_duration(json: &[u8]) -> Result<f64> {
     let probe: Probe = serde_json::from_slice(json).context("Invalid ffprobe output")?;
     let seconds: f64 = probe
@@ -95,6 +100,7 @@ fn parse_duration(json: &[u8]) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Checks valid durations and rejects missing, nonnumeric, or zero values.
     #[test]
     fn parses_and_validates_duration() {
         assert_eq!(
