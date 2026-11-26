@@ -67,3 +67,58 @@ Blade Runner (1982)\
 
 Movie metadata is provided by TMDB. This product uses the TMDB API but is not
 endorsed or certified by TMDB.
+
+## TV series
+
+The series workflow uses [TheTVDB API v4](https://thetvdb.github.io/v4-api/)
+and requires your own API key. A subscriber-supported key also requires a
+subscriber PIN; see [TheTVDB's API information](https://thetvdb.com/api-information).
+In PowerShell, set the credentials for the current session:
+
+```powershell
+$env:TVDB_API_KEY = 'your-api-key'
+$env:TVDB_PIN = 'your-subscriber-pin' # only for subscriber-supported keys
+```
+
+Do not commit credentials. Run the `series` command with one or more disc
+directories under the same parent:
+
+```powershell
+cargo run --release -- series "C:\Video\Raised by Wolves Season 1 Disc 1" "C:\Video\Raised by Wolves Season 1 Disc 2" "C:\Video\Raised by Wolves Season 1 Disc 3"
+```
+
+Use `--ffprobe "C:\path\to\ffprobe.exe"` if needed. The program strips season
+and disc numbers from the search title, shows TVDB series matches with available
+writers and cast, and uses the selected series' official/aired episode order.
+It asks for a season number if one is missing from a directory name. Disc
+directories are ordered by season and disc number. If disc numbers are missing,
+directory names determine order.
+
+Review one disc at a time. For each disc the next unassigned episodes are
+matched to its files to minimize total absolute runtime difference, ignoring
+filename order. At most one episode per file is suggested. A missing match
+costs 15 minutes, so files with very different runtimes can be left unmatched;
+an unknown episode runtime costs five minutes for any file. This is a
+heuristic: extras and incomplete discs can shift the suggested episode range.
+Differences of at least five minutes are flagged, but review every assignment.
+Each assignment shows the full video path.
+
+Enter `episode video` to assign a file, `episode 0` to clear one, `play 3`
+(or `play video 3`) to play video 3 with `mpv` on `PATH`, or `done` to confirm
+that disc. Close mpv to return to the mapping prompt.
+Numbers refer to the displayed lists; a file and an episode can each be assigned
+only once. Assigning to another season requires confirmation. Use `back` to
+revisit the prior disc; the current disc's mapping
+will be reset and suggested again. TVDB sometimes lacks runtimes, titles, writers, or
+cast; missing assigned episode titles are requested before output.
+
+The final preview requires confirmation. Assigned videos are moved into
+`Show Name (Year)\Season 01\Show Name (Year) - s01e01 - Episode Title.mkv`
+beside the input directories. Existing output files are never intentionally
+overwritten. Unassigned files and the original disc directories remain in
+place. Moves use hard links followed by removal of source names, requiring a
+filesystem that supports hard links. If a source removal fails, the command
+reports the affected path and retains remaining sources and destination links;
+inspect both locations before retrying.
+
+Series metadata provided by [TheTVDB](https://thetvdb.com/).

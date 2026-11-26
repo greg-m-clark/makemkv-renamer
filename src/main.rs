@@ -1,5 +1,7 @@
 mod movies;
 mod naming;
+mod series;
+mod tvdb;
 mod video;
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +10,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(version, about = "Match and rename a MakeMKV movie directory")]
+#[command(
+    version,
+    about = "Match and rename a MakeMKV movie directory",
+    after_help = "For TV episodes, use: makemkv-renamer series --help"
+)]
 struct Args {
     /// Directory containing the extracted videos
     directory: PathBuf,
@@ -85,6 +91,12 @@ fn choose_video(videos: &[video::Video]) -> Result<usize> {
 /// Errors are propagated to the caller; declining the final confirmation leaves
 /// the files unchanged.
 fn run() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "series")
+    {
+        return series::run();
+    }
     let args = Args::parse();
     let directory = args
         .directory
